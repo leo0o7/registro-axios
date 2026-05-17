@@ -25,6 +25,7 @@ LOGIN_URL = f"{BASE_URL}/Pages/SD/SD_Login.aspx"
 APP_AJAX_URL = f"{BASE_URL}/Pages/APP/APP_Ajax_Get.aspx"
 ACTION_ARGOMENTI_PAGE = "FAMILY_REGISTRO_CLASSE_ARGOMENTI"
 ACTION_ARGOMENTI_LISTA = "FAMILY_REGISTRO_CLASSE_ARGOMENTI_LISTA"
+ACTION_DASHBOARD_LOAD = "DashboardLoad"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
@@ -115,6 +116,11 @@ class RegistroClient:
             f"requests login ok: referer={client.referer}, rvt_len={len(client.rvt)}, "
             f"cookies={sorted(session.cookies.keys())}"
         )
+        try:
+            client.app_request(ACTION_DASHBOARD_LOAD, None, method="GET")
+            client.debug_log("DashboardLoad call succeeded")
+        except (RuntimeError, requests.RequestException) as exc:
+            client.debug_log(f"DashboardLoad call failed (non-fatal): {exc}")
         return client
 
     @classmethod
@@ -148,9 +154,8 @@ class RegistroClient:
                 pass
 
             try:
-                page.wait_for_selector("input#_AXToken", timeout=30_000)
-                rvt = page.locator("input#_AXToken").first.get_attribute("value")
-            except PlaywrightTimeoutError:
+                rvt = page.evaluate("document.getElementById('_AXToken')?.value") or None
+            except PlaywrightError:
                 rvt = None
 
             dashboard_html = page.content()
@@ -453,17 +458,13 @@ def main(argv: list[str] | None = None) -> int:
         first_auth = "requests" if args.auth == "auto" else args.auth
         try:
             client = login_client(args, customer_id, username, password, customer_id_spid, first_auth)
-            return run_command(args, client)
         except RuntimeError as exc:
             if args.auth != "auto" or not should_retry_with_browser(exc):
                 raise
-            if client:
-                client.close()
-                client = None
             if args.debug:
-                print("debug: requests session was rejected; retrying with browser auth", file=sys.stderr)
+                print("debug: requests login failed; retrying with browser auth", file=sys.stderr)
             client = login_client(args, customer_id, username, password, customer_id_spid, "browser")
-            return run_command(args, client)
+        return run_command(args, client)
     except (RuntimeError, requests.RequestException) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
