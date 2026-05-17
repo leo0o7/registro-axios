@@ -1,7 +1,7 @@
 [project]
 name = "registro-axios"
 version = "0.1.0"
-description = "Export lesson topics from Axios Registro Elettronico."
+description = "Export lesson topics and homework from Axios Registro Elettronico."
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
