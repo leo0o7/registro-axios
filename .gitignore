@@ -1,0 +1,24 @@
+# Local environments
+.venv/
+bin/
+include/
+lib/
+lib64/
+share/
+pyvenv.cfg
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Secrets / runtime files
+.env
+.env.*
+!.env.example
+cookies.txt
+
+# Used for fetching data
+output/

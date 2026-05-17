@@ -1,0 +1,21 @@
+[project]
+name = "registro-axios"
+version = "0.1.0"
+description = "Export lesson topics from Axios Registro Elettronico."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "beautifulsoup4>=4.14.0",
+    "playwright>=1.55.0",
+    "requests>=2.32.5",
+]
+
+[project.scripts]
+registro-axios = "registro.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.18,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "registro"
