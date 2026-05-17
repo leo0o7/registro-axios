@@ -8,9 +8,10 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin
 
 import requests
@@ -25,7 +26,10 @@ LOGIN_URL = f"{BASE_URL}/Pages/SD/SD_Login.aspx"
 APP_AJAX_URL = f"{BASE_URL}/Pages/APP/APP_Ajax_Get.aspx"
 ACTION_ARGOMENTI_PAGE = "FAMILY_REGISTRO_CLASSE_ARGOMENTI"
 ACTION_ARGOMENTI_LISTA = "FAMILY_REGISTRO_CLASSE_ARGOMENTI_LISTA"
+ACTION_COMPITI_PAGE = "FAMILY_REGISTRO_CLASSE_COMPITI"
+ACTION_COMPITI_LISTA = "FAMILY_REGISTRO_CLASSE_COMPITI_LISTA"
 ACTION_DASHBOARD_LOAD = "DashboardLoad"
+DEFAULT_PAGE_SIZE = 10
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
@@ -351,22 +355,28 @@ class RegistroClient:
             print(f"debug: {message}", file=sys.stderr)
 
     def load_subjects(self) -> list[Subject]:
-        subjects = parse_subjects(self.dashboard_html)
-        if subjects:
-            return subjects
+        page_subjects: list[list[Subject]] = [parse_subjects(self.dashboard_html)]
+        for action in (ACTION_ARGOMENTI_PAGE, ACTION_COMPITI_PAGE):
+            for method, payload in (("GET", None), ("POST", {}), ("POST", None)):
+                try:
+                    response = self.app_request(action, payload, method=method)
+                except (RuntimeError, requests.RequestException):
+                    continue
+                subjects = parse_subjects(extract_html_payload(response))
+                if subjects:
+                    page_subjects.append(subjects)
+                    break
 
-        for method, payload in (("GET", None), ("POST", {}), ("POST", None)):
-            try:
-                response = self.app_request(ACTION_ARGOMENTI_PAGE, payload, method=method)
-            except (RuntimeError, requests.RequestException):
-                continue
-            subjects = parse_subjects(extract_html_payload(response))
-            if subjects:
-                return subjects
+        return merge_subject_lists(page_subjects)
 
-        return []
-
-    def fetch_argomenti(self, subject_id: str | None, page_size: int) -> list[dict[str, str]]:
+    def _fetch_paginated_action(
+        self,
+        action: str,
+        subject_id: str | None,
+        page_size: int,
+        normalize_row: Callable[[Any], dict[str, str]],
+        resource_name: str,
+    ) -> list[dict[str, str]]:
         rows: list[dict[str, str]] = []
         start = 0
         draw = 2
@@ -382,13 +392,13 @@ class RegistroClient:
                 "search": {"value": "", "regex": False},
                 "iMatId": subject_id or "",
             }
-            response = self.app_request(ACTION_ARGOMENTI_LISTA, payload)
+            response = self.app_request(action, payload)
             data = response_json(response)
             batch = data.get("data") or []
             if not isinstance(batch, list):
-                raise RuntimeError("unexpected argomenti response: 'data' is not a list")
+                raise RuntimeError(f"unexpected {resource_name} response: 'data' is not a list")
 
-            rows.extend(normalize_argomento(row) for row in batch)
+            rows.extend(normalize_row(row) for row in batch)
             total = parse_int(data.get("recordsFiltered"), data.get("recordsTotal"), len(rows))
 
             if not batch:
@@ -398,17 +408,49 @@ class RegistroClient:
 
         return rows
 
+    def fetch_argomenti(self, subject_id: str | None, page_size: int) -> list[dict[str, str]]:
+        return self._fetch_paginated_action(
+            ACTION_ARGOMENTI_LISTA,
+            subject_id,
+            page_size,
+            normalize_argomento,
+            "argomenti",
+        )
+
+    def fetch_compiti(self, subject_id: str | None, page_size: int) -> list[dict[str, str]]:
+        return self._fetch_paginated_action(
+            ACTION_COMPITI_LISTA,
+            subject_id,
+            page_size,
+            normalize_compito,
+            "compiti",
+        )
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Fetch Axios Registro Elettronico lesson topics (argomenti)."
+        description="Fetch Axios Registro Elettronico lesson topics and homework."
     )
-    parser.add_argument("subject", nargs="?", help="subject name as shown by Axios")
-    parser.add_argument("--subject-id", help="Axios fsMateria/iMatId value")
-    parser.add_argument("--all", action="store_true", help="fetch all available lesson topics")
-    parser.add_argument("--list-subjects", action="store_true", help="print known subjects and exit")
-    parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
-    parser.add_argument("--page-size", type=positive_int, default=10)
+    add_auth_args(parser)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    add_fetch_parser(
+        subparsers,
+        "argomenti",
+        "fetch lesson topics",
+        "fetch all available lesson topics",
+    )
+    add_fetch_parser(
+        subparsers,
+        "compiti",
+        "fetch homework and tests",
+        "fetch all available homework and tests",
+    )
+    subparsers.add_parser("subjects", help="print known subjects and exit")
+    return parser.parse_args(argv)
+
+
+def add_auth_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--auth",
         choices=("auto", "browser", "manual", "requests"),
@@ -432,7 +474,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("REGISTRO_CUSTOMER_ID_SPID"),
         help="defaults to --customer-id",
     )
-    return parser.parse_args(argv)
+
+
+def add_fetch_parser(
+    subparsers: argparse._SubParsersAction,
+    name: str,
+    help_text: str,
+    all_help: str,
+) -> None:
+    parser = subparsers.add_parser(name, help=help_text)
+    parser.add_argument("subject", nargs="?", help="subject name as shown by Axios")
+    parser.add_argument("--subject-id", help="Axios fsMateria/iMatId value")
+    parser.add_argument("--all", action="store_true", help=all_help)
+    parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
+    parser.add_argument("--page-size", type=positive_int, default=DEFAULT_PAGE_SIZE)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -442,12 +497,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.curl_file and args.auth == "auto":
         args.auth = "manual"
 
-    if args.all and (args.subject or args.subject_id):
-        print("Use either --all or one subject, not both.", file=sys.stderr)
-        return 2
-    if not args.list_subjects and not args.all and not args.subject and not args.subject_id:
-        print("Pass a subject, --subject-id, --all, or --list-subjects.", file=sys.stderr)
-        return 2
+    if args.command in ("argomenti", "compiti"):
+        if args.all and (args.subject or args.subject_id):
+            print("Use either --all or one subject, not both.", file=sys.stderr)
+            return 2
+        if args.subject and args.subject_id:
+            print("Use either a subject name or --subject-id, not both.", file=sys.stderr)
+            return 2
+        if not args.all and not args.subject and not args.subject_id:
+            print(f"Pass a subject, --subject-id, or --all for {args.command}.", file=sys.stderr)
+            return 2
 
     try:
         if args.auth == "manual":
@@ -551,8 +610,19 @@ def extract_curl_header(text: str, name: str) -> str | None:
 
 def run_command(args: argparse.Namespace, client: RegistroClient) -> int:
     subjects = client.load_subjects()
-    if args.list_subjects:
-        return print_subjects(client, subjects, args.page_size)
+    if args.command == "subjects":
+        return print_subjects(client, subjects)
+
+    return run_fetch_command(args, client, subjects)
+
+
+def run_fetch_command(
+    args: argparse.Namespace,
+    client: RegistroClient,
+    subjects: list[Subject],
+) -> int:
+    resource_name = args.command
+    fetch_rows = client.fetch_compiti if resource_name == "compiti" else client.fetch_argomenti
 
     subject_id = args.subject_id
     client_side_subject_filter = args.subject if args.subject and not args.all else None
@@ -569,16 +639,20 @@ def run_command(args: argparse.Namespace, client: RegistroClient) -> int:
                     f"Known subjects: {known}"
                 )
 
-    rows = client.fetch_argomenti(subject_id, args.page_size)
+    rows = fetch_rows(subject_id, args.page_size)
     if client_side_subject_filter:
-        rows = [row for row in rows if subject_matches(row["materia"], client_side_subject_filter)]
+        materia = resolve_subject_name([row["materia"] for row in rows], client_side_subject_filter)
+        if materia:
+            rows = [row for row in rows if subject_matches(row["materia"], materia)]
+        else:
+            rows = []
         if not rows:
             raise RuntimeError(
-                f"could not find argomenti for subject '{client_side_subject_filter}'. "
-                "Run --list-subjects to inspect names returned by Axios, or pass --subject-id."
+                f"could not find {resource_name} for subject '{client_side_subject_filter}'. "
+                "Run subjects to inspect names returned by Axios, or pass --subject-id."
             )
 
-    write_rows(rows, args.format)
+    write_rows(rows, args.format, resource_name)
     return 0
 
 
@@ -679,20 +753,51 @@ def parse_subjects(page_html: str) -> list[Subject]:
     return subjects
 
 
+def merge_subject_lists(subject_lists: list[list[Subject]]) -> list[Subject]:
+    by_name: dict[str, Subject] = {}
+    for subjects in subject_lists:
+        for subject in subjects:
+            normalized_name = normalize_subject(subject.name)
+            existing = by_name.get(normalized_name)
+            if existing and existing.subject_id != subject.subject_id:
+                raise RuntimeError(
+                    "conflicting Axios subject ids for "
+                    f"'{existing.name}': {existing.subject_id} and {subject.subject_id}"
+                )
+            if not existing:
+                by_name[normalized_name] = subject
+    return list(by_name.values())
+
+
 def resolve_subject(subjects: list[Subject], query: str) -> Subject | None:
     if not subjects:
         return None
 
+    name = resolve_subject_name([subject.name for subject in subjects], query)
+    if name is None:
+        return None
+    normalized_name = normalize_subject(name)
+    for subject in subjects:
+        if normalize_subject(subject.name) == normalized_name:
+            return subject
+    return None
+
+
+def resolve_subject_name(names: list[str], query: str) -> str | None:
+    unique_names = list(dict.fromkeys(name for name in names if name))
+    if not unique_names:
+        return None
+
     normalized_query = normalize_subject(query)
-    exact = [subject for subject in subjects if normalize_subject(subject.name) == normalized_query]
+    exact = [name for name in unique_names if normalize_subject(name) == normalized_query]
     if len(exact) == 1:
         return exact[0]
 
-    partial = [subject for subject in subjects if normalized_query in normalize_subject(subject.name)]
+    partial = [name for name in unique_names if normalized_query in normalize_subject(name)]
     if len(partial) == 1:
         return partial[0]
     if len(partial) > 1:
-        choices = ", ".join(subject.name for subject in partial)
+        choices = ", ".join(partial)
         raise RuntimeError(f"subject '{query}' is ambiguous: {choices}")
     return None
 
@@ -702,7 +807,10 @@ def subject_matches(value: str, query: str) -> bool:
 
 
 def normalize_subject(value: str) -> str:
-    return compact_text(value).casefold()
+    text = unicodedata.normalize("NFKD", compact_text(value).casefold())
+    text = "".join(character for character in text if not unicodedata.combining(character))
+    text = re.sub(r"[^\w]+", " ", text, flags=re.ASCII)
+    return " ".join(text.split())
 
 
 def normalize_argomento(row: Any) -> dict[str, str]:
@@ -712,6 +820,18 @@ def normalize_argomento(row: Any) -> dict[str, str]:
         "giorno": clean_text(row.get("giorno")),
         "materia": compact_text(row.get("materia")),
         "testo": clean_text(row.get("testo")),
+        "inserito": compact_text(row.get("inserito")),
+    }
+
+
+def normalize_compito(row: Any) -> dict[str, str]:
+    if not isinstance(row, dict):
+        raise RuntimeError("unexpected compiti response: row is not an object")
+    return {
+        "giorno": clean_text(row.get("giorno")),
+        "materia": compact_text(row.get("materia")),
+        "testo": clean_text(row.get("testo")),
+        "verifica": clean_text(row.get("verifica")),
         "inserito": compact_text(row.get("inserito")),
     }
 
@@ -752,34 +872,56 @@ def positive_int(value: str) -> int:
     return number
 
 
-def print_subjects(client: RegistroClient, subjects: list[Subject], page_size: int) -> int:
+def print_subjects(client: RegistroClient, subjects: list[Subject]) -> int:
     if subjects:
         for subject in subjects:
             print(f"{subject.name}\t{subject.subject_id}")
         return 0
 
-    rows = client.fetch_argomenti(None, page_size)
+    rows = client.fetch_argomenti(None, DEFAULT_PAGE_SIZE)
     for name in sorted({row["materia"] for row in rows if row["materia"]}):
         print(name)
     return 0
 
 
-def write_rows(rows: list[dict[str, str]], output_format: str) -> None:
+def write_rows(rows: list[dict[str, str]], output_format: str, resource_name: str) -> None:
     if output_format == "json":
         json.dump(rows, sys.stdout, ensure_ascii=False, indent=2)
         print()
         return
 
     if output_format == "csv":
-        writer = csv.DictWriter(sys.stdout, fieldnames=("giorno", "materia", "testo", "inserito"))
+        fieldnames = ("giorno", "materia", "testo", "inserito")
+        if resource_name == "compiti":
+            fieldnames = ("giorno", "materia", "testo", "verifica", "inserito")
+        writer = csv.DictWriter(sys.stdout, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
         return
 
+    if resource_name == "compiti":
+        write_compiti_text(rows)
+        return
+
+    write_argomenti_text(rows)
+
+
+def write_argomenti_text(rows: list[dict[str, str]]) -> None:
     for row in rows:
         author = f" ({row['inserito']})" if row["inserito"] else ""
         print(f"{row['giorno']} - {row['materia']}{author}")
         print(row["testo"])
+        print()
+
+
+def write_compiti_text(rows: list[dict[str, str]]) -> None:
+    for row in rows:
+        author = f" ({row['inserito']})" if row["inserito"] else ""
+        print(f"{row['giorno']} - {row['materia']}{author}")
+        if row["testo"]:
+            print(f"Compito: {row['testo']}")
+        if row["verifica"]:
+            print(f"Verifica: {row['verifica']}")
         print()
 
 

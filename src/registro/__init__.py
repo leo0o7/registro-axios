@@ -1,1 +1,1 @@
-"""Export lesson topics from Axios Registro Elettronico."""
+"""Export lesson topics and homework from Axios Registro Elettronico."""
